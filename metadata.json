@@ -1,0 +1,6 @@
+{
+  "name": "LumaCam",
+  "description": "Pro AI camera app with real-time filters, Night Sight, RAW DNG capture, video recording, high-resolution export, and cloud backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

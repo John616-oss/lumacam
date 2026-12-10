@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">LumaCam</string>
+    <string name="tagline_pro_camera">LMC Computational Optics &amp; AI Studio</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_out">Sign out</string>
+    <string name="auth_subtitle">Sign in with your Google account to unlock AI photo enhancement and personal cloud backup across devices.</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_desc">LumaCam needs camera permission to render real-time optical filters, capture Night Sight frames, record video, and shoot RAW DNG photos.</string>
+    <string name="grant_permission">Enable Camera</string>
+    <string name="mode_photo">Photo</string>
+    <string name="mode_night">Night Sight</string>
+    <string name="mode_raw">RAW Pro</string>
+    <string name="mode_video">Video</string>
+    <string name="tab_camera">Camera</string>
+    <string name="tab_gallery">Gallery</string>
+    <string name="tab_studio">AI Studio</string>
+    <string name="tab_cloud">Cloud</string>
+    <string name="ai_enhance_title">AI Photo Enhancer</string>
+    <string name="cloud_backup_title">Cloud Backup Vault</string>
+    <string name="export_high_res">Export High-Res</string>
+    <string name="error_generic">Something went wrong. Please try again.</string>
+</resources>

@@ -1,0 +1,120 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserCameraProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             data.autoBackupEnabled is bool &&
+             data.preferredExportFormat in ['JPEG', 'PNG', 'RAW_DNG'] &&
+             data.preferredLmcProfile is string && data.preferredLmcProfile.size() >= 1 && data.preferredLmcProfile.size() <= 40 &&
+             data.backupCount is int && data.backupCount >= 0 && data.backupCount <= 1000000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudBackupItem(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.mediaType in ['PHOTO', 'VIDEO', 'RAW_DNG'] &&
+             data.captureMode in ['PHOTO', 'NIGHT_SIGHT', 'RAW_PRO', 'VIDEO'] &&
+             data.filterName is string && data.filterName.size() >= 1 && data.filterName.size() <= 40 &&
+             data.resolutionLabel is string && data.resolutionLabel.size() >= 1 && data.resolutionLabel.size() <= 32 &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2000000000 &&
+             data.hasRawDng is bool &&
+             data.aiEnhanced is bool &&
+             (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 600)) &&
+             (!('cameraTelemetry' in data) || (data.cameraTelemetry is string && data.cameraTelemetry.size() <= 200)) &&
+             (!('previewBase64' in data) || (data.previewBase64 is string && data.previewBase64.size() <= 500000)) &&
+             (!('localUri' in data) || (data.localUri is string && data.localUri.size() <= 500)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get, list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'autoBackupEnabled',
+                         'preferredExportFormat', 'preferredLmcProfile',
+                         'backupCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'autoBackupEnabled',
+                         'preferredExportFormat', 'preferredLmcProfile',
+                         'backupCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserCameraProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserCameraProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'autoBackupEnabled',
+                         'preferredExportFormat', 'preferredLmcProfile',
+                         'backupCount', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /backups/{backupId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(backupId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(backupId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'mediaType', 'captureMode',
+                           'filterName', 'resolutionLabel', 'fileSizeBytes',
+                           'hasRawDng', 'aiEnhanced', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'mediaType', 'captureMode',
+                           'filterName', 'resolutionLabel', 'fileSizeBytes',
+                           'hasRawDng', 'aiEnhanced', 'aiSummary',
+                           'cameraTelemetry', 'previewBase64', 'localUri',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCloudBackupItem(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(backupId) &&
+                         isValidCloudBackupItem(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'filterName', 'aiEnhanced', 'aiSummary',
+                           'previewBase64', 'updatedAt'
+                         ]);
+      }
+    }
+  }
+}

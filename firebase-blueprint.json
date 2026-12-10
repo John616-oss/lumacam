@@ -1,0 +1,154 @@
+{
+  "entities": {
+    "UserCameraProfile": {
+      "title": "UserCameraProfile",
+      "description": "Per-user cloud backup settings and LumaCam preferences",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name"
+        },
+        "email": {
+          "type": "string",
+          "description": "User email address"
+        },
+        "autoBackupEnabled": {
+          "type": "boolean",
+          "description": "Whether captures automatically sync to cloud backup"
+        },
+        "preferredExportFormat": {
+          "type": "string",
+          "enum": ["JPEG", "PNG", "RAW_DNG"],
+          "description": "Default high-resolution export format"
+        },
+        "preferredLmcProfile": {
+          "type": "string",
+          "description": "Preferred LMC tone curve and filter preset"
+        },
+        "backupCount": {
+          "type": "integer",
+          "description": "Count of cloud-backed captures"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update"
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "autoBackupEnabled",
+        "preferredExportFormat",
+        "preferredLmcProfile",
+        "backupCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackupItem": {
+      "title": "CloudBackupItem",
+      "description": "Cloud-backed photo, RAW DNG, or video capture record with AI enhancement summary and compressed snapshot preview",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner"
+        },
+        "title": {
+          "type": "string",
+          "description": "Capture filename or title"
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["PHOTO", "VIDEO", "RAW_DNG"],
+          "description": "Captured media format type"
+        },
+        "captureMode": {
+          "type": "string",
+          "enum": ["PHOTO", "NIGHT_SIGHT", "RAW_PRO", "VIDEO"],
+          "description": "Camera mode used for capture"
+        },
+        "filterName": {
+          "type": "string",
+          "description": "Real-time LMC filter applied"
+        },
+        "resolutionLabel": {
+          "type": "string",
+          "description": "Capture resolution description"
+        },
+        "fileSizeBytes": {
+          "type": "integer",
+          "description": "Original local media size in bytes"
+        },
+        "hasRawDng": {
+          "type": "boolean",
+          "description": "Whether a companion RAW DNG file was captured"
+        },
+        "aiEnhanced": {
+          "type": "boolean",
+          "description": "Whether Gemini AI enhancement was applied"
+        },
+        "aiSummary": {
+          "type": "string",
+          "description": "AI enhancement recipe and lighting critique"
+        },
+        "cameraTelemetry": {
+          "type": "string",
+          "description": "Camera EXIF telemetry string"
+        },
+        "previewBase64": {
+          "type": "string",
+          "description": "Compressed WebP/JPEG cloud preview thumbnail encoded in Base64"
+        },
+        "localUri": {
+          "type": "string",
+          "description": "Originating device MediaStore URI"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of backup creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update"
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "mediaType",
+        "captureMode",
+        "filterName",
+        "resolutionLabel",
+        "fileSizeBytes",
+        "hasRawDng",
+        "aiEnhanced",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserCameraProfile" },
+      "description": "Per-user camera cloud backup settings and profile"
+    },
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupItem" },
+      "description": "Per-user cloud-backed camera captures and AI enhancement metadata"
+    }
+  }
+}
