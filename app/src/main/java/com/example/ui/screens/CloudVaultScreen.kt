@@ -81,6 +81,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.CloudUiState
 import com.example.viewmodel.LumaCamViewModel
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
 import kotlin.math.roundToInt
 
@@ -97,7 +98,8 @@ fun CloudVaultScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val backupsState by viewModel.cloudBackups.collectAsStateWithLifecycle()
     val localMedia by viewModel.localMedia.collectAsStateWithLifecycle()
-    val user = Firebase.auth.currentUser
+    val firebaseAvailable = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
+    val user = if (firebaseAvailable) Firebase.auth.currentUser else null
 
     var isConnectingGoogle by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
@@ -261,7 +263,11 @@ fun CloudVaultScreen(
                 when (val state = backupsState) {
                     is CloudUiState.SignedOut -> {
                         Text(
-                            text = "All photos, RAW DNGs, and videos are saved locally on your phone (DCIM/LumaCam & Movies/LumaCam). Connect Google only if you want optional online backup sync.",
+                            text = if (firebaseAvailable) {
+                                "All photos, RAW DNGs, and videos are saved locally on your phone (DCIM/LumaCam & Movies/LumaCam). Connect Google only if you want optional online backup sync."
+                            } else {
+                                "All photos, RAW DNGs, and videos are saved locally on your phone (DCIM/LumaCam & Movies/LumaCam). Firebase google-services.json was not bundled in this GitHub build, so optional Cloud Sync is disabled."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
@@ -272,48 +278,50 @@ fun CloudVaultScreen(
                                 color = CrimsonRec
                             )
                         }
-                        Button(
-                            onClick = {
-                                isConnectingGoogle = true
-                                authError = null
-                                onGoogleSignInClicked(
-                                    context = context,
-                                    credentialManager = credentialManager,
-                                    onAuthSuccess = {
-                                        isConnectingGoogle = false
-                                        onAuthStateChanged()
-                                    },
-                                    onAuthError = { msg ->
-                                        isConnectingGoogle = false
-                                        authError = msg
-                                    },
-                                    scope = scope,
-                                    onAuthCancelled = {
-                                        isConnectingGoogle = false
-                                    }
-                                )
-                            },
-                            enabled = !isConnectingGoogle,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = SlateSurfaceVariant,
-                                contentColor = SapphireAi
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("optional_google_connect_button")
-                        ) {
-                            if (isConnectingGoogle) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = SapphireAi,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Connecting...")
-                            } else {
-                                Text("Connect Google for Cloud Sync (Optional)")
+                        if (firebaseAvailable) {
+                            Button(
+                                onClick = {
+                                    isConnectingGoogle = true
+                                    authError = null
+                                    onGoogleSignInClicked(
+                                        context = context,
+                                        credentialManager = credentialManager,
+                                        onAuthSuccess = {
+                                            isConnectingGoogle = false
+                                            onAuthStateChanged()
+                                        },
+                                        onAuthError = { msg ->
+                                            isConnectingGoogle = false
+                                            authError = msg
+                                        },
+                                        scope = scope,
+                                        onAuthCancelled = {
+                                            isConnectingGoogle = false
+                                        }
+                                    )
+                                },
+                                enabled = !isConnectingGoogle,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SlateSurfaceVariant,
+                                    contentColor = SapphireAi
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("optional_google_connect_button")
+                            ) {
+                                if (isConnectingGoogle) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = SapphireAi,
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Connecting...")
+                                } else {
+                                    Text("Connect Google for Cloud Sync (Optional)")
+                                }
                             }
                         }
                     }

@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -66,6 +67,7 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.LumaCamViewModel
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 
@@ -107,14 +109,22 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun LumaCamAppRoot() {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val context = LocalContext.current
+    val firebaseAvailable = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
+    var currentUser by remember(firebaseAvailable) {
+        mutableStateOf(if (firebaseAvailable) Firebase.auth.currentUser else null)
+    }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    DisposableEffect(firebaseAvailable) {
+        if (!firebaseAvailable) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                currentUser = auth.currentUser
+            }
+            Firebase.auth.addAuthStateListener(listener)
+            onDispose { Firebase.auth.removeAuthStateListener(listener) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
     val uid = currentUser?.uid
@@ -133,7 +143,9 @@ fun LumaCamAppRoot() {
         }
         LumaCamMainShell(
             viewModel = viewModel,
-            onAuthStateChanged = { currentUser = Firebase.auth.currentUser }
+            onAuthStateChanged = {
+                currentUser = if (firebaseAvailable) Firebase.auth.currentUser else null
+            }
         )
     }
 }

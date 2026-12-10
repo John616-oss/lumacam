@@ -30,6 +30,7 @@ import com.example.model.LmcFilter
 import com.example.model.ToneAdjustments
 import com.example.model.UserCameraProfile
 import com.example.model.VideoQualityOption
+import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -76,7 +77,7 @@ class LumaCamViewModel(
     private val currentUserId: String?,
     private val mediaDao: CapturedMediaDao,
     private val prefsRepo: CameraPreferencesRepository,
-    private val cloudRepo: CloudBackupRepository,
+    private val cloudRepo: CloudBackupRepository?,
     private val aiRepo: AiPhotoEnhancerRepository
 ) : ViewModel() {
 
@@ -99,7 +100,7 @@ class LumaCamViewModel(
         )
 
     val cloudProfile: StateFlow<CloudUiState<UserCameraProfile?>> =
-        if (currentUserId.isNullOrBlank()) {
+        if (currentUserId.isNullOrBlank() || cloudRepo == null) {
             MutableStateFlow<CloudUiState<UserCameraProfile?>>(CloudUiState.SignedOut).asStateFlow()
         } else {
             cloudRepo
@@ -122,7 +123,7 @@ class LumaCamViewModel(
         }
 
     val cloudBackups: StateFlow<CloudUiState<List<CloudBackupItem>>> =
-        if (currentUserId.isNullOrBlank()) {
+        if (currentUserId.isNullOrBlank() || cloudRepo == null) {
             MutableStateFlow<CloudUiState<List<CloudBackupItem>>>(CloudUiState.SignedOut).asStateFlow()
         } else {
             cloudRepo
@@ -155,9 +156,10 @@ class LumaCamViewModel(
     }
 
     fun syncUserProfile(displayName: String, email: String?) {
+        val repo = cloudRepo ?: return
         if (currentUserId.isNullOrBlank()) return
         viewModelScope.launch {
-            cloudRepo.ensureUserProfile(displayName, email)
+            repo.ensureUserProfile(displayName, email)
                 .onFailure { Log.w(TAG, "Profile sync warning", it) }
         }
     }
@@ -202,7 +204,8 @@ class LumaCamViewModel(
     }
 
     fun syncMediaToCloud(media: CapturedMediaEntity, silent: Boolean = false) {
-        if (currentUserId.isNullOrBlank()) {
+        val repo = cloudRepo
+        if (currentUserId.isNullOrBlank() || repo == null) {
             if (!silent) {
                 _globalBanner.value = "Saved locally on device. Connect a Google account in Cloud & Settings if you want online sync."
             }
@@ -214,7 +217,7 @@ class LumaCamViewModel(
             } else {
                 media
             }
-            val result = cloudRepo.backupCapturedMedia(appContext, payloadEntity)
+            val result = repo.backupCapturedMedia(appContext, payloadEntity)
             result.onSuccess { backupId ->
                 mediaDao.markCloudSynced(media.id, backupId)
                 if (!silent) {
@@ -238,9 +241,10 @@ class LumaCamViewModel(
     }
 
     fun deleteCloudBackup(backupId: String) {
+        val repo = cloudRepo ?: return
         if (currentUserId.isNullOrBlank()) return
         viewModelScope.launch {
-            cloudRepo.deleteBackup(backupId).onSuccess {
+            repo.deleteBackup(backupId).onSuccess {
                 _globalBanner.value = "Removed backup from Cloud Vault"
             }.onFailure {
                 _globalBanner.value = it.localizedMessage ?: "Failed to remove backup"
@@ -419,7 +423,7 @@ class LumaCamViewModel(
                 if (sourceId != null) {
                     mediaDao.updateAiEnhanced(sourceId, exportedUri.toString(), aiSummary)
                     val existing = mediaDao.getById(sourceId)
-                    if (!currentUserId.isNullOrBlank() && existing?.cloudBackupId != null) {
+                    if (!currentUserId.isNullOrBlank() && existing?.cloudBackupId != null && cloudRepo != null) {
                         cloudRepo.updateBackupAiEnhancement(
                             context = appContext,
                             backupId = existing.cloudBackupId,
@@ -473,7 +477,7 @@ class LumaCamViewModel(
     fun setAutoCloudBackup(enabled: Boolean) {
         viewModelScope.launch {
             prefsRepo.setAutoCloudBackup(enabled)
-            if (!currentUserId.isNullOrBlank()) {
+            if (!currentUserId.isNullOrBlank() && cloudRepo != null) {
                 cloudRepo.updateProfilePreferences(
                     autoBackupEnabled = enabled,
                     preferredExportFormat = settings.value.defaultExportFormat.name,
@@ -486,7 +490,7 @@ class LumaCamViewModel(
     fun setDefaultExportFormat(format: ExportFormat) {
         viewModelScope.launch {
             prefsRepo.setExportFormat(format)
-            if (!currentUserId.isNullOrBlank()) {
+            if (!currentUserId.isNullOrBlank() && cloudRepo != null) {
                 cloudRepo.updateProfilePreferences(
                     autoBackupEnabled = settings.value.autoCloudBackup,
                     preferredExportFormat = format.name,
@@ -502,15 +506,19 @@ class LumaCamViewModel(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val cloudRepo = if (FirebaseApp.getApps(app).isNotEmpty()) {
+                    val databaseId = app.getString(R.string.firestore_database_id)
+                    CloudBackupRepository(FirebaseFirestore.getInstance(databaseId))
+                } else {
+                    null
+                }
                 val localDb = LumaCamDatabase.getInstance(app)
                 LumaCamViewModel(
                     appContext = app.applicationContext,
                     currentUserId = currentUserId,
                     mediaDao = localDb.capturedMediaDao(),
                     prefsRepo = CameraPreferencesRepository(app),
-                    cloudRepo = CloudBackupRepository(db),
+                    cloudRepo = cloudRepo,
                     aiRepo = AiPhotoEnhancerRepository()
                 )
             }
