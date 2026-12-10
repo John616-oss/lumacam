@@ -11,7 +11,9 @@ import android.graphics.ColorMatrix as AndroidColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import android.media.CamcorderProfile
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -167,10 +169,10 @@ class CameraEngineController(private val context: Context) {
                 }
             this.imageAnalysis = analysisUseCase
 
-            // Probe system CamcorderProfile / EncoderProfiles before instantiating VideoCapture or
-            // Recorder.getVideoCapabilities() to avoid CapabilitiesByQuality: No supported EncoderProfiles
-            // on virtual/emulator cameras or devices without EncoderProfiles.
-            val encoderProbe = probeVideoEncoderProfiles(lensFacing)
+            // Probe Camera2 MediaRecorder output sizes + MediaCodec AVC encoder capabilities
+            // without calling CamcorderProfile (avoids E/MediaProfiles) or Recorder.getVideoCapabilities
+            // in non-video modes (avoids E/CapabilitiesByQuality).
+            val encoderProbe = probeVideoCapabilities(lensFacing)
 
             val videoUseCase = if (mode == CameraMode.VIDEO && encoderProbe.hasAnyProfile) {
                 val targetQuality = when (videoQuality) {
@@ -183,6 +185,7 @@ class CameraEngineController(private val context: Context) {
                     encoderProbe.supportedQualities.forEach { if (it !in this) add(it) }
                 }
                 val recorder = Recorder.Builder()
+                    .setVideoCapabilitiesSource(Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES)
                     .setQualitySelector(
                         QualitySelector.fromOrderedList(
                             orderedQualities,
@@ -244,15 +247,18 @@ class CameraEngineController(private val context: Context) {
 
             applyLiveFilterEffect(previewView, activeFilter)
 
-            val supports4k = if (encoderProbe.hasAnyProfile) {
+            val supports4k = if (mode == CameraMode.VIDEO && encoderProbe.hasAnyProfile) {
                 try {
-                    val cap = Recorder.getVideoCapabilities(boundCamera.cameraInfo)
+                    val cap = Recorder.getVideoCapabilities(
+                        boundCamera.cameraInfo,
+                        Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+                    )
                     cap.isQualitySupported(Quality.UHD, DynamicRange.SDR)
                 } catch (_: Exception) {
                     encoderProbe.supports4k
                 }
             } else {
-                false
+                encoderProbe.supports4k
             }
             CameraBindResult(
                 hasNightExtension = nightExtAvailable,
@@ -270,7 +276,7 @@ class CameraEngineController(private val context: Context) {
         }
     }
 
-    private fun probeVideoEncoderProfiles(lensFacing: Int): VideoEncoderProbe {
+    private fun probeVideoCapabilities(lensFacing: Int): VideoEncoderProbe {
         return try {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
                 ?: return VideoEncoderProbe(emptyList(), false)
@@ -283,33 +289,46 @@ class CameraEngineController(private val context: Context) {
                 manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
             } ?: return VideoEncoderProbe(emptyList(), false)
 
-            val numericId = cameraId.toIntOrNull()
-            val qualityMap = listOf(
-                Quality.UHD to CamcorderProfile.QUALITY_2160P,
-                Quality.FHD to CamcorderProfile.QUALITY_1080P,
-                Quality.HD to CamcorderProfile.QUALITY_720P,
-                Quality.SD to CamcorderProfile.QUALITY_480P
-            )
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val videoSizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+            if (videoSizes.isEmpty()) {
+                return VideoEncoderProbe(emptyList(), false)
+            }
 
-            val supported = qualityMap.mapNotNull { (quality, profileId) ->
-                val isSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try {
-                        val profiles = CamcorderProfile.getAll(cameraId, profileId)
-                        profiles != null && profiles.videoProfiles.isNotEmpty()
-                    } catch (_: Exception) {
-                        false
+            val avcCaps = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                .codecInfos
+                .filter { info ->
+                    info.isEncoder && info.supportedTypes.any {
+                        it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
                     }
-                } else if (numericId != null) {
-                    try {
-                        @Suppress("DEPRECATION")
-                        CamcorderProfile.hasProfile(numericId, profileId)
-                    } catch (_: Exception) {
-                        false
-                    }
-                } else {
-                    false
                 }
-                if (isSupported) quality else null
+                .mapNotNull { info ->
+                    try {
+                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)?.videoCapabilities
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+            if (avcCaps.isEmpty()) {
+                return VideoEncoderProbe(emptyList(), false)
+            }
+
+            fun supportsResolution(width: Int, height: Int): Boolean {
+                val cameraSupports = videoSizes.any {
+                    (it.width >= width && it.height >= height) ||
+                        (it.width == height && it.height == width)
+                }
+                val codecSupports = avcCaps.any { it.isSizeSupported(width, height) }
+                return cameraSupports && codecSupports
+            }
+
+            val supported = buildList {
+                if (supportsResolution(3840, 2160)) add(Quality.UHD)
+                if (supportsResolution(1920, 1080)) add(Quality.FHD)
+                if (supportsResolution(1280, 720)) add(Quality.HD)
+                if (supportsResolution(720, 480) || supportsResolution(640, 480)) add(Quality.SD)
             }
 
             VideoEncoderProbe(
@@ -317,7 +336,7 @@ class CameraEngineController(private val context: Context) {
                 supports4k = Quality.UHD in supported
             )
         } catch (e: Exception) {
-            Log.w(TAG, "Video encoder profile probe skipped", e)
+            Log.w(TAG, "Video capability probe skipped", e)
             VideoEncoderProbe(emptyList(), false)
         }
     }
