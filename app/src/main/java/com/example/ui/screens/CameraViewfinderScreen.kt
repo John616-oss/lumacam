@@ -320,37 +320,49 @@ fun CameraViewfinderScreen(
         settings.videoStabilizationEnabled,
         preferDedicatedUltraWide
     ) {
-        if (cameraMode == CameraMode.VIDEO && !hasAudioPermission) {
-            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        try {
+            if (cameraMode == CameraMode.VIDEO && !hasAudioPermission) {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            val bindResult = controller.bindCamera(
+                lifecycleOwner = lifecycleOwner,
+                previewView = previewView,
+                lensFacing = lensFacing,
+                mode = cameraMode,
+                videoQuality = settings.videoQuality,
+                videoStabilizationEnabled = settings.videoStabilizationEnabled,
+                preferDedicatedUltraWide = preferDedicatedUltraWide,
+                flashMode = flashMode,
+                activeFilter = activeFilter,
+                onError = { msg ->
+                    if (!msg.contains("cancellation", ignoreCase = true) &&
+                        !msg.contains("composition", ignoreCase = true) &&
+                        !msg.contains("canceled", ignoreCase = true) &&
+                        !msg.contains("cancelled", ignoreCase = true)
+                    ) {
+                        toastStatus = msg
+                    }
+                }
+            )
+            hasNightExtension = bindResult.hasNightExtension
+            val info = RawDngCaptureManager.inspectHardwareCapabilities(
+                context = context,
+                lensFacing = lensFacing,
+                hasNightExtension = bindResult.hasNightExtension,
+                supportsVideoRecording = bindResult.supportsVideoRecording,
+                supports4kVideo = bindResult.supports4kVideo,
+                supportsVideoStabilization = bindResult.supportsVideoStabilization,
+                hasUltraWideLens = bindResult.hasUltraWideLens,
+                hardwareMinZoom = bindResult.hardwareMinZoom,
+                hardwareMaxZoom = bindResult.hardwareMaxZoom
+            )
+            hardwareInfo = info
+            onHardwareCapabilitiesUpdated(info)
+            controller.setZoomRatio(zoomRatio)
+            controller.applyProManualControls(proState)
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // Clean coroutine cancellation when leaving composition or changing parameters
         }
-        val bindResult = controller.bindCamera(
-            lifecycleOwner = lifecycleOwner,
-            previewView = previewView,
-            lensFacing = lensFacing,
-            mode = cameraMode,
-            videoQuality = settings.videoQuality,
-            videoStabilizationEnabled = settings.videoStabilizationEnabled,
-            preferDedicatedUltraWide = preferDedicatedUltraWide,
-            flashMode = flashMode,
-            activeFilter = activeFilter,
-            onError = { msg -> toastStatus = msg }
-        )
-        hasNightExtension = bindResult.hasNightExtension
-        val info = RawDngCaptureManager.inspectHardwareCapabilities(
-            context = context,
-            lensFacing = lensFacing,
-            hasNightExtension = bindResult.hasNightExtension,
-            supportsVideoRecording = bindResult.supportsVideoRecording,
-            supports4kVideo = bindResult.supports4kVideo,
-            supportsVideoStabilization = bindResult.supportsVideoStabilization,
-            hasUltraWideLens = bindResult.hasUltraWideLens,
-            hardwareMinZoom = bindResult.hardwareMinZoom,
-            hardwareMaxZoom = bindResult.hardwareMaxZoom
-        )
-        hardwareInfo = info
-        onHardwareCapabilitiesUpdated(info)
-        controller.setZoomRatio(zoomRatio)
-        controller.applyProManualControls(proState)
     }
 
     LaunchedEffect(proState) {

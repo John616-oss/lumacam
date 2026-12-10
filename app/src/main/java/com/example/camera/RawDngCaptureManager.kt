@@ -294,6 +294,7 @@ object RawDngCaptureManager {
                 )
             )
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Log.e(TAG, "RAW DNG capture failed", e)
             Result.failure(e)
         } finally {

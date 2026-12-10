@@ -59,6 +59,7 @@ import com.example.model.LmcFilter
 import com.example.model.ProManualState
 import com.example.model.VideoQualityOption
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -163,6 +164,7 @@ class CameraEngineController(private val context: Context) {
                     extensionsManager = it
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.w(TAG, "ExtensionsManager unavailable", e)
                 null
             }
@@ -351,6 +353,7 @@ class CameraEngineController(private val context: Context) {
                 hardwareMaxZoom = hardwareMaxZoom
             )
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.e(TAG, "Camera bind failed", e)
             onError(e.localizedMessage ?: "Failed to initialize camera.")
             CameraBindResult(
@@ -719,6 +722,7 @@ class CameraEngineController(private val context: Context) {
                 )
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.e(TAG, "Photo capture failed", e)
             Result.failure(e)
         }
@@ -825,6 +829,7 @@ class CameraEngineController(private val context: Context) {
             if (canBracketEv) {
                 camera?.cameraControl?.setExposureCompensationIndex(baseEvIndex)
             }
+            if (e is CancellationException) throw e
             Log.e(TAG, "HDR+ capture failed", e)
             Result.failure(e)
         }
@@ -899,6 +904,7 @@ class CameraEngineController(private val context: Context) {
                 )
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.e(TAG, "Night Sight capture failed", e)
             Result.failure(e)
         }
@@ -979,19 +985,19 @@ class CameraEngineController(private val context: Context) {
                         try {
                             val bmp = imageProxyToBitmap(image)
                             if (bmp != null) {
-                                cont.resume(bmp)
+                                if (cont.isActive) cont.resume(bmp) else bmp.recycle()
                             } else {
-                                cont.resumeWithException(IllegalStateException("Unable to decode captured frame."))
+                                if (cont.isActive) cont.resumeWithException(IllegalStateException("Unable to decode captured frame."))
                             }
                         } catch (e: Exception) {
-                            cont.resumeWithException(e)
+                            if (cont.isActive) cont.resumeWithException(e)
                         } finally {
                             image.close()
                         }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        cont.resumeWithException(exception)
+                        if (cont.isActive) cont.resumeWithException(exception)
                     }
                 }
             )
@@ -1097,11 +1103,11 @@ class CameraEngineController(private val context: Context) {
         suspendCancellableCoroutine { cont ->
             addListener({
                 try {
-                    cont.resume(get())
+                    if (cont.isActive) cont.resume(get())
                 } catch (e: ExecutionException) {
-                    cont.resumeWithException(e.cause ?: e)
+                    if (cont.isActive) cont.resumeWithException(e.cause ?: e)
                 } catch (e: Exception) {
-                    cont.resumeWithException(e)
+                    if (cont.isActive) cont.resumeWithException(e)
                 }
             }, ContextCompat.getMainExecutor(context))
             cont.invokeOnCancellation { cancel(false) }
