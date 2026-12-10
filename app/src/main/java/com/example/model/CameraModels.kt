@@ -163,11 +163,39 @@ data class AiEnhancementPlan(
     val adjustments: ToneAdjustments
 )
 
+enum class ProControlParam(val shortLabel: String) {
+    ISO("ISO"),
+    SHUTTER("S"),
+    FOCUS("MF")
+}
+
+data class ProManualState(
+    val isEnabled: Boolean = false,
+    val iso: Int? = null,
+    val exposureTimeNs: Long? = null,
+    val focusDistanceDiopters: Float? = null,
+    val activeParam: ProControlParam = ProControlParam.ISO
+) {
+    val hasActiveOverride: Boolean
+        get() = isEnabled && (iso != null || exposureTimeNs != null || focusDistanceDiopters != null)
+}
+
 data class HardwareCapabilitiesInfo(
     val hasRawSensor: Boolean = false,
     val hasHardwareNightExtension: Boolean = false,
     val supportsVideoRecording: Boolean = true,
     val supports4kVideo: Boolean = true,
+    val supportsVideoStabilization: Boolean = false,
+    val hasUltraWideLens: Boolean = false,
+    val hardwareMinZoom: Float = 1.0f,
+    val hardwareMaxZoom: Float = 5.0f,
+    val supportsManualSensor: Boolean = false,
+    val supportsManualFocus: Boolean = false,
+    val isoMin: Int = 100,
+    val isoMax: Int = 3200,
+    val exposureMinNs: Long = 125_000L,
+    val exposureMaxNs: Long = 500_000_000L,
+    val minFocusDistance: Float = 0f,
     val apertureLabel: String = "f/1.8",
     val isoRangeLabel: String = "ISO 50-3200",
     val sensorSummary: String = "Inspecting optical hardware..."

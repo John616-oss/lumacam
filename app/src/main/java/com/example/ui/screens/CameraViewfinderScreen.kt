@@ -23,6 +23,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,12 +54,14 @@ import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RawOn
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -83,12 +88,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -109,7 +116,13 @@ import com.example.camera.RawDngCaptureManager
 import com.example.model.CameraMode
 import com.example.model.HardwareCapabilitiesInfo
 import com.example.model.LmcFilter
+import com.example.model.ProManualState
 import com.example.model.VideoQualityOption
+import com.example.ui.components.CompactZoomWheelDial
+import com.example.ui.components.ProManualControlDrawer
+import com.example.ui.components.TimerCountdownOverlay
+import com.example.ui.components.ViewfinderQuickQualityBar
+import com.example.ui.components.formatShutterSpeed
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonRec
 import com.example.ui.theme.EmeraldSync
@@ -120,6 +133,7 @@ import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurfaceVariant
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.LumaCamViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.atan2
@@ -178,6 +192,7 @@ fun CameraViewfinderScreen(
     var minZoom by remember { mutableFloatStateOf(1f) }
     var maxZoom by remember { mutableFloatStateOf(5f) }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var preferDedicatedUltraWide by remember { mutableStateOf(false) }
 
     var minEv by remember { mutableIntStateOf(-6) }
     var maxEv by remember { mutableIntStateOf(6) }
@@ -199,6 +214,10 @@ fun CameraViewfinderScreen(
     var hardwareInfo by remember { mutableStateOf(HardwareCapabilitiesInfo()) }
     var toastStatus by remember { mutableStateOf<String?>(null) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var isAeAfLocked by remember { mutableStateOf(false) }
+    var proState by remember { mutableStateOf(ProManualState()) }
+    var timerCountdownRemaining by remember { mutableIntStateOf(0) }
+    var activeTimerJob by remember { mutableStateOf<Job?>(null) }
     var tiltDegrees by remember { mutableFloatStateOf(0f) }
 
     // Accelerometer spirit leveler
@@ -243,7 +262,8 @@ fun CameraViewfinderScreen(
         controller.onZoomRangeKnown = { minZ, maxZ ->
             minZoom = minZ
             maxZoom = maxZ
-            zoomRatio = zoomRatio.coerceIn(minZ, maxZ)
+            val floor = if (preferDedicatedUltraWide) 0.5f else minZ
+            zoomRatio = zoomRatio.coerceIn(floor, 20.0f)
         }
         controller.onExposureRangeKnown = { minE, maxE, _ ->
             minEv = minE
@@ -262,8 +282,44 @@ fun CameraViewfinderScreen(
         }
     }
 
-    // Re-bind camera whenever mode, lens, or video quality changes
-    LaunchedEffect(lensFacing, cameraMode, settings.videoQuality) {
+    fun applyZoom(targetZoom: Float, fromPreset: Boolean = false) {
+        if (targetZoom < 0.78f) {
+            if (minZoom <= 0.75f) {
+                preferDedicatedUltraWide = false
+                zoomRatio = targetZoom.coerceIn(minZoom, 20.0f)
+                controller.setZoomRatio(zoomRatio)
+            } else if (hardwareInfo.hasUltraWideLens) {
+                preferDedicatedUltraWide = true
+                zoomRatio = 0.5f
+            } else {
+                preferDedicatedUltraWide = false
+                zoomRatio = minZoom
+                controller.setZoomRatio(minZoom)
+                if (fromPreset) {
+                    toastStatus = "No ultra-wide lens on this camera — using widest ${"%.1f".format(minZoom)}x"
+                }
+            }
+        } else {
+            preferDedicatedUltraWide = false
+            zoomRatio = targetZoom.coerceIn(minZoom, 20.0f)
+            controller.setZoomRatio(zoomRatio)
+        }
+    }
+
+    val digitalZoomFactor = if (preferDedicatedUltraWide && minZoom > 0.75f) {
+        1.0f
+    } else {
+        (zoomRatio / maxZoom.coerceAtLeast(1f)).coerceIn(1.0f, 20.0f)
+    }
+
+    // Re-bind camera whenever mode, lens, video quality, stabilization, or ultra-wide lens changes
+    LaunchedEffect(
+        lensFacing,
+        cameraMode,
+        settings.videoQuality,
+        settings.videoStabilizationEnabled,
+        preferDedicatedUltraWide
+    ) {
         if (cameraMode == CameraMode.VIDEO && !hasAudioPermission) {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -273,6 +329,8 @@ fun CameraViewfinderScreen(
             lensFacing = lensFacing,
             mode = cameraMode,
             videoQuality = settings.videoQuality,
+            videoStabilizationEnabled = settings.videoStabilizationEnabled,
+            preferDedicatedUltraWide = preferDedicatedUltraWide,
             flashMode = flashMode,
             activeFilter = activeFilter,
             onError = { msg -> toastStatus = msg }
@@ -283,20 +341,37 @@ fun CameraViewfinderScreen(
             lensFacing = lensFacing,
             hasNightExtension = bindResult.hasNightExtension,
             supportsVideoRecording = bindResult.supportsVideoRecording,
-            supports4kVideo = bindResult.supports4kVideo
+            supports4kVideo = bindResult.supports4kVideo,
+            supportsVideoStabilization = bindResult.supportsVideoStabilization,
+            hasUltraWideLens = bindResult.hasUltraWideLens,
+            hardwareMinZoom = bindResult.hardwareMinZoom,
+            hardwareMaxZoom = bindResult.hardwareMaxZoom
         )
         hardwareInfo = info
         onHardwareCapabilitiesUpdated(info)
+        controller.setZoomRatio(zoomRatio)
+        controller.applyProManualControls(proState)
+    }
+
+    LaunchedEffect(proState) {
+        controller.applyProManualControls(proState)
+    }
+
+    LaunchedEffect(lensFacing) {
+        isAeAfLocked = false
+        proState = ProManualState()
     }
 
     LaunchedEffect(activeFilter) {
         controller.applyLiveFilterEffect(previewView, activeFilter)
     }
 
-    LaunchedEffect(focusTapOffset) {
-        if (focusTapOffset != null) {
+    LaunchedEffect(focusTapOffset, isAeAfLocked) {
+        if (focusTapOffset != null && !isAeAfLocked) {
             delay(1400L)
-            focusTapOffset = null
+            if (!isAeAfLocked) {
+                focusTapOffset = null
+            }
         }
     }
 
@@ -312,31 +387,77 @@ fun CameraViewfinderScreen(
             .fillMaxSize()
             .background(ObsidianBg)
     ) {
-        // 1. Live Hardware Viewfinder + Real-Time Filter
-        AndroidView(
-            factory = { previewView },
+        // 1. Live Hardware Viewfinder + Real-Time Filter + Digital Super-Zoom Viewport
+        Box(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
                 .pointerInput(previewView) {
-                    detectTapGestures { offset ->
-                        focusTapOffset = offset
-                        controller.focusAtPoint(previewView, offset.x, offset.y)
+                    detectTapGestures(
+                        onTap = { offset ->
+                            if (isAeAfLocked) {
+                                isAeAfLocked = false
+                            }
+                            focusTapOffset = offset
+                            controller.focusAtPoint(previewView, offset.x, offset.y)
+                        },
+                        onLongPress = { offset ->
+                            isAeAfLocked = true
+                            focusTapOffset = offset
+                            controller.lockAeAfAtPoint(previewView, offset.x, offset.y)
+                            toastStatus = "AE/AF Locked — tap viewfinder or AE/AF pill to unlock"
+                        }
+                    )
+                }
+                .pointerInput(previewView, minZoom, maxZoom, hardwareInfo.hasUltraWideLens) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                if (zoomChange != 1f) {
+                                    val minAllowed = if (hardwareInfo.hasUltraWideLens || minZoom < 0.75f) {
+                                        minOf(0.5f, minZoom)
+                                    } else {
+                                        minZoom
+                                    }
+                                    applyZoom((zoomRatio * zoomChange).coerceIn(minAllowed, 20.0f))
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
                     }
                 }
-        )
-
-        // Pre-API 31 fallback live color-filtered overlay when a non-Natural filter is active
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
-            activeFilter != LmcFilter.NATURAL &&
-            legacyFilteredBitmap != null
         ) {
-            Image(
-                bitmap = legacyFilteredBitmap!!.asImageBitmap(),
-                contentDescription = "Real-time filtered preview",
-                contentScale = ContentScale.Crop,
-                colorFilter = ColorFilter.colorMatrix(ColorMatrix(activeFilter.colorMatrix)),
-                modifier = Modifier.fillMaxSize()
+            AndroidView(
+                factory = { previewView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = digitalZoomFactor
+                        scaleY = digitalZoomFactor
+                    }
             )
+
+            // Pre-API 31 fallback live color-filtered overlay when a non-Natural filter is active
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+                activeFilter != LmcFilter.NATURAL &&
+                legacyFilteredBitmap != null
+            ) {
+                Image(
+                    bitmap = legacyFilteredBitmap!!.asImageBitmap(),
+                    contentDescription = "Real-time filtered preview",
+                    contentScale = ContentScale.Crop,
+                    colorFilter = ColorFilter.colorMatrix(ColorMatrix(activeFilter.colorMatrix)),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = digitalZoomFactor
+                            scaleY = digitalZoomFactor
+                        }
+                )
+            }
         }
 
         // 2. Optical Rule-of-Thirds Grid & Spirit Leveler Overlay
@@ -373,14 +494,34 @@ fun CameraViewfinderScreen(
             }
         }
 
-        // Tap-to-focus reticle
+        // Tap-to-focus / AE-AF Lock reticle
         focusTapOffset?.let { pos ->
             Box(
                 modifier = Modifier
-                    .offset { IntOffset((pos.x - 36).roundToInt(), (pos.y - 36).roundToInt()) }
-                    .size(56.dp)
-                    .border(2.dp, AmberGold, CircleShape)
-            )
+                    .offset { IntOffset((pos.x - 42).roundToInt(), (pos.y - 42).roundToInt()) }
+                    .size(62.dp)
+                    .border(
+                        width = if (isAeAfLocked) 2.5.dp else 2.dp,
+                        color = if (isAeAfLocked) EmeraldSync else AmberGold,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                if (isAeAfLocked) {
+                    Surface(
+                        color = EmeraldSync,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.offset(y = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "AE/AF Locked",
+                            tint = ObsidianBg,
+                            modifier = Modifier.padding(3.dp).size(11.dp)
+                        )
+                    }
+                }
+            }
         }
 
         // 3. Top Pro Telemetry HUD & Quick Controls
@@ -449,7 +590,11 @@ fun CameraViewfinderScreen(
                                 CameraMode.RAW_PRO -> if (hardwareInfo.hasRawSensor) "DNG 16-BIT" else "LOSSLESS PNG"
                                 CameraMode.NIGHT_SIGHT -> if (hasNightExtension) "EXT NIGHT" else "LMC ${settings.nightBurstFrames}F"
                                 CameraMode.VIDEO -> settings.videoQuality.label
-                                CameraMode.PHOTO -> "${activeFilter.shortTag} • ${hardwareInfo.apertureLabel}"
+                                CameraMode.PHOTO -> buildString {
+                                    if (settings.hdrPlusEnabled) append("HDR+") else append(activeFilter.shortTag)
+                                    if (settings.clarityEnhanceEnabled) append(" • CRISP")
+                                    append(" • ${hardwareInfo.apertureLabel}")
+                                }
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = AmberGold,
@@ -486,6 +631,48 @@ fun CameraViewfinderScreen(
                     }
                 }
             }
+
+            // Quick Top-Bar Image Clarity & Pro Controls
+            if (!isRecordingVideo) {
+                ViewfinderQuickQualityBar(
+                    cameraMode = cameraMode,
+                    hdrPlusEnabled = settings.hdrPlusEnabled,
+                    clarityEnabled = settings.clarityEnhanceEnabled,
+                    timerSeconds = settings.timerSeconds,
+                    proState = proState,
+                    isAeAfLocked = isAeAfLocked,
+                    isBusy = isCapturing || timerCountdownRemaining > 0,
+                    onToggleHdrPlus = { viewModel.setHdrPlusEnabled(!settings.hdrPlusEnabled) },
+                    onToggleClarity = { viewModel.setClarityEnhanceEnabled(!settings.clarityEnhanceEnabled) },
+                    onCycleTimer = {
+                        val next = when (settings.timerSeconds) {
+                            0 -> 3
+                            3 -> 10
+                            else -> 0
+                        }
+                        viewModel.setTimerSeconds(next)
+                    },
+                    onTogglePro = { proState = proState.copy(isEnabled = !proState.isEnabled) },
+                    onUnlockAeAf = {
+                        isAeAfLocked = false
+                        focusTapOffset = null
+                        controller.unlockAeAf()
+                    }
+                )
+            }
+
+            // Expandable Pro Manual Controls Drawer (ISO, Shutter Speed, Manual Focus)
+            ProManualControlDrawer(
+                visible = proState.isEnabled && cameraMode != CameraMode.VIDEO && !isRecordingVideo,
+                proState = proState,
+                hardwareInfo = hardwareInfo,
+                onSelectParam = { param -> proState = proState.copy(activeParam = param) },
+                onUpdateState = { updated -> proState = updated },
+                onResetAuto = {
+                    proState = ProManualState(isEnabled = true, activeParam = proState.activeParam)
+                    controller.applyProManualControls(proState)
+                }
+            )
 
             // Live Luminance Histogram + Night Sight Smart Suggestion Row
             Row(
@@ -548,23 +735,73 @@ fun CameraViewfinderScreen(
                     }
                 }
 
-                // Video Resolution Picker when in Video Mode
+                // Video Resolution & Stabilization Controls when in Video Mode
                 if (cameraMode == CameraMode.VIDEO && !isRecordingVideo) {
-                    if (!hardwareInfo.supportsVideoRecording) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val stabActive = settings.videoStabilizationEnabled && hardwareInfo.supportsVideoStabilization
                         Surface(
-                            color = ObsidianBg.copy(alpha = 0.78f),
+                            color = when {
+                                !hardwareInfo.supportsVideoStabilization -> ObsidianBg.copy(alpha = 0.65f)
+                                stabActive -> AmberGold
+                                else -> ObsidianBg.copy(alpha = 0.72f)
+                            },
                             shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.border(1.dp, AmberGold.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                            modifier = Modifier
+                                .border(
+                                    width = 1.dp,
+                                    color = if (stabActive) AmberGold else SlateBorder,
+                                    shape = RoundedCornerShape(999.dp)
+                                )
+                                .clickable {
+                                    if (hardwareInfo.supportsVideoStabilization) {
+                                        viewModel.setVideoStabilizationEnabled(!settings.videoStabilizationEnabled)
+                                    } else {
+                                        toastStatus = "Hardware EIS/OIS stabilization not reported on this virtual camera"
+                                    }
+                                }
+                                .testTag("video_stabilization_toggle")
                         ) {
-                            Text(
-                                text = "Video needs hardware EncoderProfiles (test on phone)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmberGold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Vibration,
+                                    contentDescription = "Toggle video stabilization",
+                                    tint = if (stabActive) ObsidianBg else TextSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        !hardwareInfo.supportsVideoStabilization -> "STAB N/A"
+                                        stabActive -> "STAB ON"
+                                        else -> "STAB OFF"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (stabActive) ObsidianBg else Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+
+                        if (!hardwareInfo.supportsVideoRecording) {
+                            Surface(
+                                color = ObsidianBg.copy(alpha = 0.78f),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.border(1.dp, AmberGold.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                            ) {
+                                Text(
+                                    text = "No EncoderProfiles",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberGold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        } else {
                             VideoQualityOption.entries.forEach { q ->
                                 val selected = settings.videoQuality == q
                                 Surface(
@@ -626,6 +863,7 @@ fun CameraViewfinderScreen(
                 val secs = (videoDurationNanos / 1_000_000_000L).toInt()
                 val mm = secs / 60
                 val ss = secs % 60
+                val stabActive = settings.videoStabilizationEnabled && hardwareInfo.supportsVideoStabilization
                 Surface(
                     color = CrimsonRec.copy(alpha = 0.92f),
                     shape = RoundedCornerShape(999.dp),
@@ -643,7 +881,12 @@ fun CameraViewfinderScreen(
                                 .background(Color.White)
                         )
                         Text(
-                            text = "%02d:%02d %s".format(mm, ss, if (isVideoPaused) "PAUSED" else "REC"),
+                            text = "%02d:%02d %s%s".format(
+                                mm,
+                                ss,
+                                if (isVideoPaused) "PAUSED" else "REC",
+                                if (stabActive) " • STAB" else ""
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White
                         )
@@ -660,9 +903,20 @@ fun CameraViewfinderScreen(
             }
         }
 
-        // Transient status / Night Sight progress pill
+        // Centered Self-Timer Countdown Overlay
+        TimerCountdownOverlay(
+            secondsRemaining = timerCountdownRemaining,
+            onCancel = {
+                activeTimerJob?.cancel()
+                activeTimerJob = null
+                timerCountdownRemaining = 0
+            },
+            modifier = Modifier.align(Alignment.Center)
+        )
+
+        // Transient status / Night Sight / HDR+ progress pill
         AnimatedVisibility(
-            visible = nightProgressText != null || toastStatus != null,
+            visible = (nightProgressText != null || toastStatus != null) && timerCountdownRemaining == 0,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -708,36 +962,15 @@ fun CameraViewfinderScreen(
                 .padding(top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Zoom Ratio Pills
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val zoomStops = listOf(0.6f, 1.0f, 2.0f, 5.0f).filter { it in minZoom..maxZoom }
-                val stops = if (zoomStops.isEmpty()) listOf(1.0f) else zoomStops
-                stops.forEach { stop ->
-                    val selected = kotlin.math.abs(zoomRatio - stop) < 0.25f
-                    Surface(
-                        color = if (selected) AmberGold else ObsidianBg.copy(alpha = 0.65f),
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .padding(horizontal = 4.dp)
-                            .clickable {
-                                zoomRatio = stop.coerceIn(minZoom, maxZoom)
-                                controller.setZoomRatio(zoomRatio)
-                            }
-                    ) {
-                        Text(
-                            text = if (stop == 1.0f) "1x" else "${stop}x",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) ObsidianBg else Color.White,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
+            // Compact Zoom Wheel Dial with 0.5x–20x Presets
+            CompactZoomWheelDial(
+                currentZoom = zoomRatio,
+                hardwareMinZoom = minZoom,
+                hardwareMaxZoom = maxZoom,
+                hasUltraWideLens = hardwareInfo.hasUltraWideLens,
+                onSelectPreset = { stop -> applyZoom(stop, fromPreset = true) },
+                onWheelZoomChanged = { nextZoom -> applyZoom(nextZoom, fromPreset = false) }
+            )
 
             // Real-Time LMC Filters Strip (for Photo / Night / RAW modes)
             if (cameraMode != CameraMode.VIDEO) {
@@ -856,56 +1089,32 @@ fun CameraViewfinderScreen(
                             }
                         )
                         .clickable(enabled = !isCapturing) {
-                            when (cameraMode) {
-                                CameraMode.VIDEO -> {
-                                    if (!hardwareInfo.supportsVideoRecording) {
-                                        toastStatus = "Hardware video EncoderProfiles unavailable on this virtual camera. Test Video recording on your phone APK."
-                                    } else if (isRecordingVideo) {
-                                        controller.stopVideoRecording()
-                                    } else {
-                                        controller.startVideoRecording(
-                                            audioEnabled = hasAudioPermission,
-                                            onStarted = {
-                                                isRecordingVideo = true
-                                                isVideoPaused = false
-                                                videoDurationNanos = 0L
-                                            },
-                                            onStatus = { dur, amp ->
-                                                videoDurationNanos = dur
-                                                audioAmplitude = amp.toFloat()
-                                            },
-                                            onFinalized = { res ->
-                                                isRecordingVideo = false
-                                                isVideoPaused = false
-                                                res.onSuccess { (uri, bytes) ->
-                                                    toastStatus = "Video saved to Movies/LumaCam"
-                                                    viewModel.recordCapturedMedia(
-                                                        title = "VID_${System.currentTimeMillis()}.mp4",
-                                                        uri = uri,
-                                                        dngUri = null,
-                                                        mediaType = "VIDEO",
-                                                        captureMode = CameraMode.VIDEO,
-                                                        filter = LmcFilter.NATURAL,
-                                                        resolutionLabel = settings.videoQuality.label,
-                                                        fileSizeBytes = bytes,
-                                                        telemetry = "${settings.videoQuality.label} • MP4"
-                                                    )
-                                                }.onFailure { err ->
-                                                    toastStatus = err.localizedMessage ?: "Video recording failed"
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                                CameraMode.NIGHT_SIGHT -> {
-                                    scope.launch {
+                            if (timerCountdownRemaining > 0) {
+                                activeTimerJob?.cancel()
+                                activeTimerJob = null
+                                timerCountdownRemaining = 0
+                                return@clickable
+                            }
+
+                            fun buildShotTelemetry(): String {
+                                val parts = mutableListOf(hardwareInfo.apertureLabel, "${"%.1f".format(zoomRatio)}x")
+                                proState.iso?.let { parts.add("ISO $it") }
+                                proState.exposureTimeNs?.let { parts.add(formatShutterSpeed(it)) }
+                                return parts.joinToString(" • ")
+                            }
+
+                            suspend fun executePhotoOrProCapture() {
+                                val telemetry = buildShotTelemetry()
+                                when (cameraMode) {
+                                    CameraMode.NIGHT_SIGHT -> {
                                         isCapturing = true
                                         val res = controller.captureNightSightPhoto(
                                             filter = activeFilter,
                                             frameCount = settings.nightBurstFrames,
                                             hasHardwareNightExt = hasNightExtension,
                                             applyWatermark = settings.watermarkEnabled,
-                                            telemetry = hardwareInfo.apertureLabel,
+                                            digitalZoomFactor = digitalZoomFactor,
+                                            telemetry = telemetry,
                                             onFrameProgress = { cur, tot ->
                                                 nightProgressText = "Hold still • Night Sight $cur/$tot"
                                             }
@@ -929,9 +1138,7 @@ fun CameraViewfinderScreen(
                                             toastStatus = err.localizedMessage ?: "Night Sight capture failed"
                                         }
                                     }
-                                }
-                                CameraMode.RAW_PRO -> {
-                                    scope.launch {
+                                    CameraMode.RAW_PRO -> {
                                         isCapturing = true
                                         nightProgressText = if (hardwareInfo.hasRawSensor) {
                                             "Capturing 16-bit RAW DNG + PNG..."
@@ -943,7 +1150,9 @@ fun CameraViewfinderScreen(
                                             previewView = previewView,
                                             filter = activeFilter,
                                             applyWatermark = settings.watermarkEnabled,
-                                            telemetry = hardwareInfo.apertureLabel,
+                                            clarityEnabled = settings.clarityEnhanceEnabled,
+                                            digitalZoomFactor = digitalZoomFactor,
+                                            telemetry = telemetry,
                                             onRebindError = { toastStatus = it }
                                         )
                                         nightProgressText = null
@@ -969,19 +1178,37 @@ fun CameraViewfinderScreen(
                                             toastStatus = err.localizedMessage ?: "RAW capture failed"
                                         }
                                     }
-                                }
-                                CameraMode.PHOTO -> {
-                                    scope.launch {
+                                    CameraMode.PHOTO -> {
                                         isCapturing = true
-                                        val res = controller.captureStandardOrFilteredPhoto(
-                                            filter = activeFilter,
-                                            exportFormat = settings.defaultExportFormat,
-                                            applyWatermark = settings.watermarkEnabled,
-                                            telemetry = hardwareInfo.apertureLabel
-                                        )
+                                        val res = if (settings.hdrPlusEnabled) {
+                                            controller.captureHdrPlusPhoto(
+                                                filter = activeFilter,
+                                                exportFormat = settings.defaultExportFormat,
+                                                applyWatermark = settings.watermarkEnabled,
+                                                clarityEnabled = settings.clarityEnhanceEnabled,
+                                                digitalZoomFactor = digitalZoomFactor,
+                                                baseEvIndex = evIndex,
+                                                isManualAeActive = proState.iso != null || proState.exposureTimeNs != null,
+                                                telemetry = telemetry,
+                                                onFrameProgress = { cur, tot ->
+                                                    nightProgressText = "HDR+ Merging $cur/$tot"
+                                                }
+                                            )
+                                        } else {
+                                            controller.captureStandardOrFilteredPhoto(
+                                                filter = activeFilter,
+                                                exportFormat = settings.defaultExportFormat,
+                                                applyWatermark = settings.watermarkEnabled,
+                                                clarityEnabled = settings.clarityEnhanceEnabled,
+                                                digitalZoomFactor = digitalZoomFactor,
+                                                telemetry = telemetry
+                                            )
+                                        }
+                                        nightProgressText = null
                                         isCapturing = false
                                         res.onSuccess { shot ->
-                                            toastStatus = "Saved ${shot.width}x${shot.height}"
+                                            val prefix = if (settings.hdrPlusEnabled) "HDR+ saved" else "Saved"
+                                            toastStatus = "$prefix (${shot.width}x${shot.height})"
                                             viewModel.recordCapturedMedia(
                                                 title = "IMG_${System.currentTimeMillis()}.${settings.defaultExportFormat.extension}",
                                                 uri = shot.uri,
@@ -997,6 +1224,67 @@ fun CameraViewfinderScreen(
                                             toastStatus = err.localizedMessage ?: "Photo capture failed"
                                         }
                                     }
+                                    CameraMode.VIDEO -> Unit
+                                }
+                            }
+
+                            if (cameraMode == CameraMode.VIDEO) {
+                                if (!hardwareInfo.supportsVideoRecording) {
+                                    toastStatus = "Hardware video EncoderProfiles unavailable on this virtual camera. Test Video recording on your phone APK."
+                                } else if (isRecordingVideo) {
+                                    controller.stopVideoRecording()
+                                } else {
+                                    controller.startVideoRecording(
+                                        audioEnabled = hasAudioPermission,
+                                        onStarted = {
+                                            isRecordingVideo = true
+                                            isVideoPaused = false
+                                            videoDurationNanos = 0L
+                                        },
+                                        onStatus = { dur, amp ->
+                                            videoDurationNanos = dur
+                                            audioAmplitude = amp.toFloat()
+                                        },
+                                        onFinalized = { res ->
+                                            isRecordingVideo = false
+                                            isVideoPaused = false
+                                            res.onSuccess { (uri, bytes) ->
+                                                toastStatus = "Video saved to Movies/LumaCam"
+                                                val stabLabel = if (settings.videoStabilizationEnabled && hardwareInfo.supportsVideoStabilization) {
+                                                    " • STAB"
+                                                } else {
+                                                    ""
+                                                }
+                                                viewModel.recordCapturedMedia(
+                                                    title = "VID_${System.currentTimeMillis()}.mp4",
+                                                    uri = uri,
+                                                    dngUri = null,
+                                                    mediaType = "VIDEO",
+                                                    captureMode = CameraMode.VIDEO,
+                                                    filter = LmcFilter.NATURAL,
+                                                    resolutionLabel = settings.videoQuality.label,
+                                                    fileSizeBytes = bytes,
+                                                    telemetry = "${settings.videoQuality.label} • ${"%.1f".format(zoomRatio)}x$stabLabel • MP4"
+                                                )
+                                            }.onFailure { err ->
+                                                toastStatus = err.localizedMessage ?: "Video recording failed"
+                                            }
+                                        }
+                                    )
+                                }
+                            } else if (settings.timerSeconds > 0) {
+                                activeTimerJob?.cancel()
+                                activeTimerJob = scope.launch {
+                                    for (sec in settings.timerSeconds downTo 1) {
+                                        timerCountdownRemaining = sec
+                                        delay(1000L)
+                                    }
+                                    timerCountdownRemaining = 0
+                                    executePhotoOrProCapture()
+                                }
+                            } else {
+                                scope.launch {
+                                    executePhotoOrProCapture()
                                 }
                             }
                         }

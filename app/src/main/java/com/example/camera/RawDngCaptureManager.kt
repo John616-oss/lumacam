@@ -44,7 +44,11 @@ object RawDngCaptureManager {
         lensFacing: Int,
         hasNightExtension: Boolean,
         supportsVideoRecording: Boolean,
-        supports4kVideo: Boolean
+        supports4kVideo: Boolean,
+        supportsVideoStabilization: Boolean,
+        hasUltraWideLens: Boolean,
+        hardwareMinZoom: Float,
+        hardwareMaxZoom: Float
     ): HardwareCapabilitiesInfo {
         return try {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -63,6 +67,10 @@ object RawDngCaptureManager {
                     hasHardwareNightExtension = hasNightExtension,
                     supportsVideoRecording = supportsVideoRecording,
                     supports4kVideo = supports4kVideo,
+                    supportsVideoStabilization = supportsVideoStabilization,
+                    hasUltraWideLens = hasUltraWideLens,
+                    hardwareMinZoom = hardwareMinZoom,
+                    hardwareMaxZoom = hardwareMaxZoom,
                     sensorSummary = "No camera sensor reported"
                 )
             }
@@ -70,10 +78,19 @@ object RawDngCaptureManager {
             val chars = manager.getCameraCharacteristics(cameraId)
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+            val hasManualCap = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
             val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
             val apertureLabel = apertures?.firstOrNull()?.let { "f/%.1f".format(it) } ?: "f/1.8"
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val isoLabel = if (isoRange != null) "ISO ${isoRange.lower}-${isoRange.upper}" else "ISO 50-3200"
+            val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val isoMin = isoRange?.lower ?: 100
+            val isoMax = isoRange?.upper ?: 3200
+            val expMin = expRange?.lower ?: 125_000L
+            val expMax = (expRange?.upper ?: 1_000_000_000L).coerceAtMost(4_000_000_000L)
+            val supportsManualSensor = hasManualCap || (isoRange != null && expRange != null)
+            val supportsManualFocus = minFocusDist > 0.05f
+            val isoLabel = if (isoRange != null) "ISO ${isoRange.lower}-${isoRange.upper}" else "ISO 100-3200"
             val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
             val mpLabel = if (pixelArray != null) {
                 val mp = (pixelArray.width * pixelArray.height) / 1_000_000f
@@ -87,6 +104,17 @@ object RawDngCaptureManager {
                 hasHardwareNightExtension = hasNightExtension,
                 supportsVideoRecording = supportsVideoRecording,
                 supports4kVideo = supports4kVideo,
+                supportsVideoStabilization = supportsVideoStabilization,
+                hasUltraWideLens = hasUltraWideLens,
+                hardwareMinZoom = hardwareMinZoom,
+                hardwareMaxZoom = hardwareMaxZoom,
+                supportsManualSensor = supportsManualSensor,
+                supportsManualFocus = supportsManualFocus,
+                isoMin = isoMin,
+                isoMax = isoMax.coerceAtLeast(isoMin + 100),
+                exposureMinNs = expMin.coerceAtLeast(10_000L),
+                exposureMaxNs = expMax.coerceAtLeast(expMin + 1_000_000L),
+                minFocusDistance = minFocusDist.coerceAtLeast(0f),
                 apertureLabel = apertureLabel,
                 isoRangeLabel = isoLabel,
                 sensorSummary = "$mpLabel • $apertureLabel • ${if (hasRaw) "RAW16 DNG Ready" else "YUV/JPEG Sensor"}"
@@ -98,6 +126,10 @@ object RawDngCaptureManager {
                 hasHardwareNightExtension = hasNightExtension,
                 supportsVideoRecording = supportsVideoRecording,
                 supports4kVideo = supports4kVideo,
+                supportsVideoStabilization = supportsVideoStabilization,
+                hasUltraWideLens = hasUltraWideLens,
+                hardwareMinZoom = hardwareMinZoom,
+                hardwareMaxZoom = hardwareMaxZoom,
                 sensorSummary = "Standard CameraX Optics"
             )
         }

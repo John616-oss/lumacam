@@ -99,6 +99,30 @@ object ImageProcessingEngine {
         }
     }
 
+    fun applyDigitalZoomCrop(
+        source: Bitmap,
+        digitalFactor: Float
+    ): Bitmap {
+        val factor = digitalFactor.coerceIn(1f, 20f)
+        if (factor <= 1.03f) return source
+
+        val cropW = (source.width / factor).roundToInt().coerceIn(24, source.width)
+        val cropH = (source.height / factor).roundToInt().coerceIn(24, source.height)
+        val left = ((source.width - cropW) / 2).coerceAtLeast(0)
+        val top = ((source.height - cropH) / 2).coerceAtLeast(0)
+
+        val cropped = Bitmap.createBitmap(source, left, top, cropW, cropH)
+        val upscaled = if (cropped.width != source.width || cropped.height != source.height) {
+            Bitmap.createScaledBitmap(cropped, source.width, source.height, true).also {
+                if (it !== cropped) cropped.recycle()
+            }
+        } else {
+            cropped
+        }
+        applyFastUnsharpMask(upscaled, 0.36f)
+        return upscaled
+    }
+
     suspend fun applyFilterAndTone(
         source: Bitmap,
         filter: LmcFilter,
@@ -311,6 +335,199 @@ object ImageProcessingEngine {
             applyVignette = true
         )
         if (finalBitmap !== merged) merged.recycle()
+        finalBitmap
+    }
+
+    /**
+     * Edge-preserving luminance denoise + micro-contrast clarity + halo-free adaptive sharpening.
+     * Smooths flat/shadow chroma & luma noise while keeping sharp object boundaries intact.
+     */
+    suspend fun applyBalancedClarityAndDenoise(
+        source: Bitmap,
+        strength: Float = 1.0f
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val w = source.width
+        val h = source.height
+        if (w < 6 || h < 6) return@withContext source
+
+        val src = IntArray(w * h)
+        val dst = IntArray(w * h)
+        source.getPixels(src, 0, w, 0, 0, w, h)
+        System.arraycopy(src, 0, dst, 0, src.size)
+
+        val lumaThreshold = 24
+        val sharpAmount = (0.44f * strength).coerceIn(0.1f, 0.75f)
+
+        // Contrast/clarity LUT: subtle midtone S-curve + clean shadow floor
+        val clarityLut = IntArray(256)
+        for (i in 0 until 256) {
+            val x = i / 255f
+            val sCurve = x * x * (3f - 2f * x)
+            val y = (x * 0.88f + sCurve * 0.12f).coerceIn(0f, 1f)
+            clarityLut[i] = (y * 255f).roundToInt().coerceIn(0, 255)
+        }
+
+        for (y in 1 until h - 1) {
+            val rowOffset = y * w
+            for (x in 1 until w - 1) {
+                val i = rowOffset + x
+                val c = src[i]
+                val cR = (c ushr 16) and 0xFF
+                val cG = (c ushr 8) and 0xFF
+                val cB = c and 0xFF
+                val cLuma = (cR * 77 + cG * 150 + cB * 29) shr 8
+
+                // 4-neighbor edge-preserving bilateral weights
+                val n0 = src[i - w]
+                val n1 = src[i + w]
+                val n2 = src[i - 1]
+                val n3 = src[i + 1]
+
+                var sumR = cR * 4
+                var sumG = cG * 4
+                var sumB = cB * 4
+                var sumW = 4
+
+                fun accumulateNeighbor(p: Int) {
+                    val pr = (p ushr 16) and 0xFF
+                    val pg = (p ushr 8) and 0xFF
+                    val pb = p and 0xFF
+                    val pLuma = (pr * 77 + pg * 150 + pb * 29) shr 8
+                    val diff = kotlin.math.abs(pLuma - cLuma)
+                    if (diff < lumaThreshold) {
+                        val wEdge = if (diff < 10) 3 else 1
+                        sumR += pr * wEdge
+                        sumG += pg * wEdge
+                        sumB += pb * wEdge
+                        sumW += wEdge
+                    }
+                }
+
+                accumulateNeighbor(n0)
+                accumulateNeighbor(n1)
+                accumulateNeighbor(n2)
+                accumulateNeighbor(n3)
+
+                // Denoised base pixel
+                val dR = sumR / sumW
+                val dG = sumG / sumW
+                val dB = sumB / sumW
+
+                // Local average for halo-free unsharp clarity
+                val avgR = (((n0 ushr 16) and 0xFF) + ((n1 ushr 16) and 0xFF) + ((n2 ushr 16) and 0xFF) + ((n3 ushr 16) and 0xFF)) shr 2
+                val avgG = (((n0 ushr 8) and 0xFF) + ((n1 ushr 8) and 0xFF) + ((n2 ushr 8) and 0xFF) + ((n3 ushr 8) and 0xFF)) shr 2
+                val avgB = ((n0 and 0xFF) + (n1 and 0xFF) + (n2 and 0xFF) + (n3 and 0xFF)) shr 2
+
+                val detailR = (dR - avgR).coerceIn(-36, 36)
+                val detailG = (dG - avgG).coerceIn(-36, 36)
+                val detailB = (dB - avgB).coerceIn(-36, 36)
+
+                val outR = clarityLut[(dR + (detailR * sharpAmount).roundToInt()).coerceIn(0, 255)]
+                val outG = clarityLut[(dG + (detailG * sharpAmount).roundToInt()).coerceIn(0, 255)]
+                val outB = clarityLut[(dB + (detailB * sharpAmount).roundToInt()).coerceIn(0, 255)]
+
+                dst[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(dst, 0, w, 0, 0, w, h)
+        out
+    }
+
+    /**
+     * True Multi-Frame Balanced HDR+ Fusion:
+     * Combines exposure-bracketed frames (-EV, 0EV, +EV) using Gaussian well-exposedness weights
+     * so highlights keep sky/cloud texture while shadows lift cleanly without excessive grain.
+     */
+    suspend fun mergeHdrPlusFrames(
+        frames: List<Bitmap>,
+        filter: LmcFilter,
+        clarityEnabled: Boolean = true
+    ): Bitmap? = withContext(Dispatchers.Default) {
+        if (frames.isEmpty()) return@withContext null
+        val base = frames.first()
+        val w = base.width
+        val h = base.height
+        val size = w * h
+
+        // Precompute well-exposedness weight (integer 1..1024) peaking around midtones (luma ~128)
+        val weightLut = IntArray(256)
+        for (i in 0 until 256) {
+            val norm = i / 255f
+            val delta = norm - 0.50f
+            val gauss = kotlin.math.exp(-(delta * delta) / (2.0f * 0.25f * 0.25f))
+            weightLut[i] = (gauss * 1020f).roundToInt().coerceIn(8, 1024)
+        }
+
+        val sumR = LongArray(size)
+        val sumG = LongArray(size)
+        val sumB = LongArray(size)
+        val sumW = IntArray(size)
+        val buf = IntArray(size)
+
+        for (frame in frames) {
+            val aligned = if (frame.width == w && frame.height == h) {
+                frame
+            } else {
+                Bitmap.createScaledBitmap(frame, w, h, true)
+            }
+            aligned.getPixels(buf, 0, w, 0, 0, w, h)
+            for (i in 0 until size) {
+                val p = buf[i]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val luma = ((r * 77 + g * 150 + b * 29) shr 8).coerceIn(0, 255)
+                val wt = weightLut[luma]
+                sumR[i] += r.toLong() * wt
+                sumG[i] += g.toLong() * wt
+                sumB[i] += b.toLong() * wt
+                sumW[i] += wt
+            }
+            if (aligned !== frame) aligned.recycle()
+        }
+
+        // Balanced HDR tone curve: gentle shadow recovery + smooth highlight rolloff
+        val hdrLut = IntArray(256)
+        for (i in 0 until 256) {
+            val x = i / 255f
+            val shadowLift = 0.085f * (1f - x).pow(2.2f)
+            val highlightRoll = -0.055f * x.pow(2.4f)
+            val y = (x + shadowLift + highlightRoll).coerceIn(0f, 1f)
+            hdrLut[i] = (y * 255f).roundToInt().coerceIn(0, 255)
+        }
+
+        for (i in 0 until size) {
+            val wt = sumW[i].coerceAtLeast(1)
+            val r = hdrLut[(sumR[i] / wt).toInt().coerceIn(0, 255)]
+            val g = hdrLut[(sumG[i] / wt).toInt().coerceIn(0, 255)]
+            val b = hdrLut[(sumB[i] / wt).toInt().coerceIn(0, 255)]
+            buf[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val fused = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        fused.setPixels(buf, 0, w, 0, 0, w, h)
+
+        val clarified = if (clarityEnabled) {
+            applyBalancedClarityAndDenoise(fused, strength = 0.95f).also {
+                if (it !== fused) fused.recycle()
+            }
+        } else {
+            fused
+        }
+
+        val finalBitmap = applyFilterAndTone(
+            source = clarified,
+            filter = filter,
+            adjustments = ToneAdjustments(
+                contrast = 0.06f,
+                saturation = 0.06f,
+                sharpness = 0f
+            ),
+            applyVignette = true
+        )
+        if (finalBitmap !== clarified) clarified.recycle()
         finalBitmap
     }
 

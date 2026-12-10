@@ -11,6 +11,7 @@ import android.graphics.ColorMatrix as AndroidColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
@@ -21,7 +22,14 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.TextureView
 import android.view.ViewGroup
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
 import androidx.camera.core.FocusMeteringAction
@@ -48,9 +56,11 @@ import androidx.lifecycle.LifecycleOwner
 import com.example.model.CameraMode
 import com.example.model.ExportFormat
 import com.example.model.LmcFilter
+import com.example.model.ProManualState
 import com.example.model.VideoQualityOption
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
@@ -65,7 +75,11 @@ private const val TAG = "CameraEngineController"
 data class CameraBindResult(
     val hasNightExtension: Boolean,
     val supportsVideoRecording: Boolean,
-    val supports4kVideo: Boolean
+    val supports4kVideo: Boolean,
+    val supportsVideoStabilization: Boolean,
+    val hasUltraWideLens: Boolean,
+    val hardwareMinZoom: Float,
+    val hardwareMaxZoom: Float
 )
 
 private data class VideoEncoderProbe(
@@ -73,6 +87,14 @@ private data class VideoEncoderProbe(
     val supports4k: Boolean
 ) {
     val hasAnyProfile: Boolean get() = supportedQualities.isNotEmpty()
+}
+
+private data class StabilizationProbe(
+    val supportsVideoEis: Boolean,
+    val supportsPreviewEis: Boolean,
+    val supportsOis: Boolean
+) {
+    val supportsAny: Boolean get() = supportsVideoEis || supportsPreviewEis || supportsOis
 }
 
 data class PhotoCaptureResult(
@@ -102,18 +124,25 @@ class CameraEngineController(private val context: Context) {
     private var currentLensFacing = CameraSelector.LENS_FACING_BACK
     private var currentMode = CameraMode.PHOTO
     private var currentVideoQuality = VideoQualityOption.FHD_1080
+    private var currentVideoStabilizationEnabled = true
+    private var currentPreferDedicatedUltraWide = false
+    private var hardwareMinZoom = 1.0f
+    private var hardwareMaxZoom = 5.0f
     private var lastFrameAnalysisTime = 0L
 
     var onTelemetryFrame: ((histogram: FloatArray, avgLuma: Float, previewFrame: Bitmap?) -> Unit)? = null
     var onZoomRangeKnown: ((minZoom: Float, maxZoom: Float) -> Unit)? = null
     var onExposureRangeKnown: ((minEv: Int, maxEv: Int, step: Float) -> Unit)? = null
 
+    @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         lifecycleOwner: LifecycleOwner,
         previewView: PreviewView,
         lensFacing: Int,
         mode: CameraMode,
         videoQuality: VideoQualityOption,
+        videoStabilizationEnabled: Boolean,
+        preferDedicatedUltraWide: Boolean = false,
         flashMode: Int,
         activeFilter: LmcFilter,
         onError: (String) -> Unit
@@ -122,6 +151,8 @@ class CameraEngineController(private val context: Context) {
         this.currentLensFacing = lensFacing
         this.currentMode = mode
         this.currentVideoQuality = videoQuality
+        this.currentVideoStabilizationEnabled = videoStabilizationEnabled
+        this.currentPreferDedicatedUltraWide = preferDedicatedUltraWide
 
         return try {
             val provider = cameraProvider ?: ProcessCameraProvider.getInstance(context).awaitFuture().also {
@@ -136,9 +167,33 @@ class CameraEngineController(private val context: Context) {
                 null
             }
 
-            val baseSelector = CameraSelector.Builder()
-                .requireLensFacing(lensFacing)
-                .build()
+            val dedicatedUltraWideId = if (mode != CameraMode.NIGHT_SIGHT) {
+                findDedicatedUltraWideCameraId(lensFacing)
+            } else {
+                null
+            }
+
+            val baseSelector = if (preferDedicatedUltraWide && dedicatedUltraWideId != null) {
+                CameraSelector.Builder()
+                    .requireLensFacing(lensFacing)
+                    .addCameraFilter(
+                        CameraFilter { cameraInfos ->
+                            val match = cameraInfos.filter { info ->
+                                try {
+                                    Camera2CameraInfo.from(info).cameraId == dedicatedUltraWideId
+                                } catch (_: Exception) {
+                                    false
+                                }
+                            }
+                            match.ifEmpty { cameraInfos }
+                        }
+                    )
+                    .build()
+            } else {
+                CameraSelector.Builder()
+                    .requireLensFacing(lensFacing)
+                    .build()
+            }
 
             val nightExtAvailable = extMgr?.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT) == true
 
@@ -148,7 +203,20 @@ class CameraEngineController(private val context: Context) {
                 baseSelector
             }
 
-            val previewUseCase = Preview.Builder().build().also {
+            val stabProbe = probeStabilizationCapabilities(lensFacing)
+            val applyStabilization = (mode == CameraMode.VIDEO) && videoStabilizationEnabled && stabProbe.supportsAny
+
+            val previewBuilder = Preview.Builder()
+            if (applyStabilization && stabProbe.supportsPreviewEis) {
+                previewBuilder.setPreviewStabilizationEnabled(true)
+            }
+            if (applyStabilization && stabProbe.supportsOis) {
+                Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
+            }
+            val previewUseCase = previewBuilder.build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
             this.preview = previewUseCase
@@ -193,7 +261,17 @@ class CameraEngineController(private val context: Context) {
                         )
                     )
                     .build()
-                VideoCapture.withOutput(recorder)
+                val videoBuilder = VideoCapture.Builder(recorder)
+                if (applyStabilization && (stabProbe.supportsVideoEis || stabProbe.supportsPreviewEis)) {
+                    videoBuilder.setVideoStabilizationEnabled(true)
+                }
+                if (applyStabilization && stabProbe.supportsOis) {
+                    Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+                videoBuilder.build()
             } else {
                 null
             }
@@ -234,6 +312,8 @@ class CameraEngineController(private val context: Context) {
             this.camera = boundCamera
             val zoomState = boundCamera.cameraInfo.zoomState.value
             if (zoomState != null) {
+                hardwareMinZoom = zoomState.minZoomRatio
+                hardwareMaxZoom = zoomState.maxZoomRatio
                 onZoomRangeKnown?.invoke(zoomState.minZoomRatio, zoomState.maxZoomRatio)
             }
             val expState = boundCamera.cameraInfo.exposureState
@@ -260,10 +340,15 @@ class CameraEngineController(private val context: Context) {
             } else {
                 encoderProbe.supports4k
             }
+            val hasUltraWide = hardwareMinZoom <= 0.75f || dedicatedUltraWideId != null
             CameraBindResult(
                 hasNightExtension = nightExtAvailable,
                 supportsVideoRecording = encoderProbe.hasAnyProfile,
-                supports4kVideo = supports4k
+                supports4kVideo = supports4k,
+                supportsVideoStabilization = stabProbe.supportsAny,
+                hasUltraWideLens = hasUltraWide,
+                hardwareMinZoom = hardwareMinZoom,
+                hardwareMaxZoom = hardwareMaxZoom
             )
         } catch (e: Exception) {
             Log.e(TAG, "Camera bind failed", e)
@@ -271,8 +356,65 @@ class CameraEngineController(private val context: Context) {
             CameraBindResult(
                 hasNightExtension = false,
                 supportsVideoRecording = false,
-                supports4kVideo = false
+                supports4kVideo = false,
+                supportsVideoStabilization = false,
+                hasUltraWideLens = false,
+                hardwareMinZoom = 1.0f,
+                hardwareMaxZoom = 1.0f
             )
+        }
+    }
+
+    private fun probeStabilizationCapabilities(lensFacing: Int): StabilizationProbe {
+        return try {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                ?: return StabilizationProbe(false, false, false)
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
+            val cameraId = manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } ?: return StabilizationProbe(false, false, false)
+
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val videoStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                ?: IntArray(0)
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                ?: IntArray(0)
+            StabilizationProbe(
+                supportsVideoEis = videoStabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON),
+                supportsPreviewEis = videoStabModes.contains(2), // CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Stabilization probe skipped", e)
+            StabilizationProbe(false, false, false)
+        }
+    }
+
+    private fun findDedicatedUltraWideCameraId(lensFacing: Int): String? {
+        return try {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
+            val matching = manager.cameraIdList.mapNotNull { id ->
+                val chars = manager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) return@mapNotNull null
+                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull()
+                    ?: return@mapNotNull null
+                id to focal
+            }
+            if (matching.size < 2) return null
+            val primaryFocal = matching.first().second
+            val widest = matching.minByOrNull { it.second } ?: return null
+            if (widest.second < primaryFocal * 0.72f) widest.first else null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -421,8 +563,9 @@ class CameraEngineController(private val context: Context) {
         }
     }
 
-    fun setZoomRatio(ratio: Float) {
-        camera?.cameraControl?.setZoomRatio(ratio)
+    fun setZoomRatio(effectiveRatio: Float) {
+        val hwZoom = effectiveRatio.coerceIn(hardwareMinZoom, hardwareMaxZoom.coerceAtLeast(hardwareMinZoom))
+        camera?.cameraControl?.setZoomRatio(hwZoom)
     }
 
     fun setExposureIndex(index: Int) {
@@ -446,16 +589,93 @@ class CameraEngineController(private val context: Context) {
         camera?.cameraControl?.startFocusAndMetering(action)
     }
 
+    fun lockAeAfAtPoint(previewView: PreviewView, x: Float, y: Float) {
+        val factory = previewView.meteringPointFactory
+        val point = factory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .disableAutoCancel()
+            .build()
+        camera?.cameraControl?.startFocusAndMetering(action)
+    }
+
+    fun unlockAeAf() {
+        camera?.cameraControl?.cancelFocusAndMetering()
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    fun applyProManualControls(state: ProManualState) {
+        val bound = camera ?: return
+        try {
+            val c2Control = Camera2CameraControl.from(bound.cameraControl)
+            if (!state.hasActiveOverride) {
+                c2Control.clearCaptureRequestOptions()
+                return
+            }
+            val optionsBuilder = CaptureRequestOptions.Builder()
+            if (state.iso != null || state.exposureTimeNs != null) {
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_OFF
+                )
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.SENSOR_SENSITIVITY,
+                    state.iso ?: 200
+                )
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.SENSOR_EXPOSURE_TIME,
+                    state.exposureTimeNs ?: 16_666_666L
+                )
+            } else {
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_ON
+                )
+            }
+            if (state.focusDistanceDiopters != null) {
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_OFF
+                )
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.LENS_FOCUS_DISTANCE,
+                    state.focusDistanceDiopters
+                )
+            } else {
+                optionsBuilder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+            }
+            c2Control.setCaptureRequestOptions(optionsBuilder.build())
+        } catch (e: Exception) {
+            Log.w(TAG, "Pro manual control apply skipped", e)
+        }
+    }
+
     suspend fun captureStandardOrFilteredPhoto(
         filter: LmcFilter,
         exportFormat: ExportFormat,
         applyWatermark: Boolean,
+        clarityEnabled: Boolean = true,
+        digitalZoomFactor: Float = 1.0f,
         telemetry: String
     ): Result<PhotoCaptureResult> {
         val capture = imageCapture
             ?: return Result.failure(IllegalStateException("Camera not ready for photo capture."))
         return try {
-            val bitmap = takeInMemoryBitmap(capture)
+            val rawBitmap = takeInMemoryBitmap(capture)
+            val zoomedBitmap = withContext(Dispatchers.Default) {
+                ImageProcessingEngine.applyDigitalZoomCrop(rawBitmap, digitalZoomFactor)
+            }.also { cropped ->
+                if (cropped !== rawBitmap) rawBitmap.recycle()
+            }
+            val bitmap = if (clarityEnabled) {
+                ImageProcessingEngine.applyBalancedClarityAndDenoise(zoomedBitmap, strength = 0.9f).also {
+                    if (it !== zoomedBitmap) zoomedBitmap.recycle()
+                }
+            } else {
+                zoomedBitmap
+            }
             val processed = if (filter != LmcFilter.NATURAL || applyWatermark) {
                 val filtered = ImageProcessingEngine.applyFilterAndTone(
                     source = bitmap,
@@ -487,13 +707,14 @@ class CameraEngineController(private val context: Context) {
             if (saved == null) {
                 Result.failure(IllegalStateException("Failed to save photo to MediaStore."))
             } else {
+                val clarityTag = if (clarityEnabled) " • CRISP" else ""
                 Result.success(
                     PhotoCaptureResult(
                         uri = saved.first,
                         fileSizeBytes = saved.second,
                         width = w,
                         height = h,
-                        telemetry = "$telemetry • ${filter.displayName}"
+                        telemetry = "$telemetry$clarityTag • ${filter.displayName}"
                     )
                 )
             }
@@ -503,11 +724,118 @@ class CameraEngineController(private val context: Context) {
         }
     }
 
+    suspend fun captureHdrPlusPhoto(
+        filter: LmcFilter,
+        exportFormat: ExportFormat,
+        applyWatermark: Boolean,
+        clarityEnabled: Boolean,
+        digitalZoomFactor: Float = 1.0f,
+        baseEvIndex: Int,
+        isManualAeActive: Boolean,
+        telemetry: String,
+        onFrameProgress: (current: Int, total: Int) -> Unit
+    ): Result<PhotoCaptureResult> {
+        val capture = imageCapture
+            ?: return Result.failure(IllegalStateException("Camera not ready for HDR+ capture."))
+        val expState = camera?.cameraInfo?.exposureState
+        val canBracketEv = !isManualAeActive &&
+            expState != null &&
+            expState.isExposureCompensationSupported &&
+            (expState.exposureCompensationRange.upper - expState.exposureCompensationRange.lower) >= 2
+
+        val capturedFrames = mutableListOf<Bitmap>()
+        return try {
+            val evTargets = if (canBracketEv && expState != null) {
+                val range = expState.exposureCompensationRange
+                val step = maxOf(1, (range.upper - range.lower) / 4).coerceAtMost(4)
+                listOf(
+                    (baseEvIndex - step).coerceIn(range.lower, range.upper),
+                    baseEvIndex.coerceIn(range.lower, range.upper),
+                    (baseEvIndex + step).coerceIn(range.lower, range.upper)
+                )
+            } else {
+                listOf(baseEvIndex, baseEvIndex, baseEvIndex)
+            }
+
+            evTargets.forEachIndexed { idx, ev ->
+                onFrameProgress(idx + 1, evTargets.size)
+                if (canBracketEv) {
+                    camera?.cameraControl?.setExposureCompensationIndex(ev)
+                    delay(105L)
+                }
+                capturedFrames.add(takeInMemoryBitmap(capture))
+            }
+
+            if (canBracketEv) {
+                camera?.cameraControl?.setExposureCompensationIndex(baseEvIndex)
+            }
+
+            val merged = ImageProcessingEngine.mergeHdrPlusFrames(
+                frames = capturedFrames,
+                filter = filter,
+                clarityEnabled = clarityEnabled
+            )
+            capturedFrames.forEach { it.recycle() }
+            capturedFrames.clear()
+
+            if (merged == null) {
+                return Result.failure(IllegalStateException("HDR+ fusion returned empty image."))
+            }
+
+            val zoomed = withContext(Dispatchers.Default) {
+                ImageProcessingEngine.applyDigitalZoomCrop(merged, digitalZoomFactor)
+            }.also { cropped ->
+                if (cropped !== merged) merged.recycle()
+            }
+
+            val finalBmp = if (applyWatermark) {
+                ImageProcessingEngine.applyLmcWatermark(zoomed, "$telemetry • HDR+", filter.displayName).also {
+                    zoomed.recycle()
+                }
+            } else {
+                zoomed
+            }
+
+            val saved = ImageProcessingEngine.saveBitmapToMediaStore(
+                context = context,
+                bitmap = finalBmp,
+                format = exportFormat,
+                fileNamePrefix = "LUMACAM_HDR"
+            )
+            val w = finalBmp.width
+            val h = finalBmp.height
+            finalBmp.recycle()
+
+            if (saved == null) {
+                Result.failure(IllegalStateException("Failed to save HDR+ photo."))
+            } else {
+                val bracketTag = if (canBracketEv) "HDR+ 3EV" else "HDR+ 3F"
+                Result.success(
+                    PhotoCaptureResult(
+                        uri = saved.first,
+                        fileSizeBytes = saved.second,
+                        width = w,
+                        height = h,
+                        telemetry = "$telemetry • $bracketTag • ${filter.displayName}"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            capturedFrames.forEach { it.recycle() }
+            if (canBracketEv) {
+                camera?.cameraControl?.setExposureCompensationIndex(baseEvIndex)
+            }
+            Log.e(TAG, "HDR+ capture failed", e)
+            Result.failure(e)
+        }
+    }
+
     suspend fun captureNightSightPhoto(
         filter: LmcFilter,
         frameCount: Int,
         hasHardwareNightExt: Boolean,
         applyWatermark: Boolean,
+        digitalZoomFactor: Float = 1.0f,
         telemetry: String,
         onFrameProgress: (current: Int, total: Int) -> Unit
     ): Result<PhotoCaptureResult> {
@@ -533,12 +861,18 @@ class CameraEngineController(private val context: Context) {
                 return Result.failure(IllegalStateException("Night Sight frame merge returned empty image."))
             }
 
+            val zoomedMerged = withContext(Dispatchers.Default) {
+                ImageProcessingEngine.applyDigitalZoomCrop(merged, digitalZoomFactor)
+            }.also { cropped ->
+                if (cropped !== merged) merged.recycle()
+            }
+
             val finalBmp = if (applyWatermark) {
-                ImageProcessingEngine.applyLmcWatermark(merged, "$telemetry • NIGHT", filter.displayName).also {
-                    merged.recycle()
+                ImageProcessingEngine.applyLmcWatermark(zoomedMerged, "$telemetry • NIGHT", filter.displayName).also {
+                    zoomedMerged.recycle()
                 }
             } else {
-                merged
+                zoomedMerged
             }
 
             val saved = ImageProcessingEngine.saveBitmapToMediaStore(
@@ -575,14 +909,18 @@ class CameraEngineController(private val context: Context) {
         previewView: PreviewView,
         filter: LmcFilter,
         applyWatermark: Boolean,
+        clarityEnabled: Boolean = true,
+        digitalZoomFactor: Float = 1.0f,
         telemetry: String,
         onRebindError: (String) -> Unit
     ): Result<PhotoCaptureResult> {
-        // 1. Capture high-res JPEG via CameraX first
+        // 1. Capture high-res PNG via CameraX first
         val jpegResult = captureStandardOrFilteredPhoto(
             filter = filter,
             exportFormat = ExportFormat.PNG,
             applyWatermark = applyWatermark,
+            clarityEnabled = clarityEnabled,
+            digitalZoomFactor = digitalZoomFactor,
             telemetry = telemetry
         )
         if (jpegResult.isFailure) {
@@ -606,6 +944,8 @@ class CameraEngineController(private val context: Context) {
                 lensFacing = currentLensFacing,
                 mode = currentMode,
                 videoQuality = currentVideoQuality,
+                videoStabilizationEnabled = currentVideoStabilizationEnabled,
+                preferDedicatedUltraWide = currentPreferDedicatedUltraWide,
                 flashMode = ImageCapture.FLASH_MODE_OFF,
                 activeFilter = filter,
                 onError = onRebindError

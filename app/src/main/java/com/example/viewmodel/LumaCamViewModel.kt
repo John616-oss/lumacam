@@ -473,6 +473,10 @@ class LumaCamViewModel(
     fun setWatermarkEnabled(v: Boolean) = viewModelScope.launch { prefsRepo.setWatermarkEnabled(v) }
     fun setNightBurstFrames(v: Int) = viewModelScope.launch { prefsRepo.setNightBurstFrames(v) }
     fun setVideoQuality(v: VideoQualityOption) = viewModelScope.launch { prefsRepo.setVideoQuality(v) }
+    fun setVideoStabilizationEnabled(v: Boolean) = viewModelScope.launch { prefsRepo.setVideoStabilizationEnabled(v) }
+    fun setHdrPlusEnabled(v: Boolean) = viewModelScope.launch { prefsRepo.setHdrPlusEnabled(v) }
+    fun setClarityEnhanceEnabled(v: Boolean) = viewModelScope.launch { prefsRepo.setClarityEnhanceEnabled(v) }
+    fun setTimerSeconds(v: Int) = viewModelScope.launch { prefsRepo.setTimerSeconds(v) }
 
     fun setAutoCloudBackup(enabled: Boolean) {
         viewModelScope.launch {

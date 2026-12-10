@@ -192,6 +192,24 @@ fun CloudVaultScreen(
                     checked = settings.watermarkEnabled,
                     onCheckedChange = viewModel::setWatermarkEnabled
                 )
+                SettingToggleRow(
+                    title = "Video Stabilization (EIS / OIS)",
+                    subtitle = "Stabilize live preview and MP4 video recording by default",
+                    checked = settings.videoStabilizationEnabled,
+                    onCheckedChange = viewModel::setVideoStabilizationEnabled
+                )
+                SettingToggleRow(
+                    title = "True HDR+ Multi-Frame",
+                    subtitle = "3-frame exposure fusion for natural highlights and shadows",
+                    checked = settings.hdrPlusEnabled,
+                    onCheckedChange = viewModel::setHdrPlusEnabled
+                )
+                SettingToggleRow(
+                    title = "Balanced Clarity & Denoise",
+                    subtitle = "Edge-preserving noise reduction and crisp detail engine",
+                    checked = settings.clarityEnhanceEnabled,
+                    onCheckedChange = viewModel::setClarityEnhanceEnabled
+                )
 
                 Column {
                     Row(
@@ -398,6 +416,26 @@ fun CloudVaultScreen(
                         !hardwareInfo.supportsVideoRecording -> "No EncoderProfiles (Phone required)"
                         hardwareInfo.supports4kVideo -> "4K UHD / 1080p FHD"
                         else -> "1080p FHD / 720p HD"
+                    }
+                )
+                DiagnosticRow(
+                    label = "Video Stabilization",
+                    value = if (hardwareInfo.supportsVideoStabilization) "Supported (EIS / OIS)" else "Unavailable on Sensor"
+                )
+                DiagnosticRow(
+                    label = "Zoom Optics",
+                    value = "${if (hardwareInfo.hasUltraWideLens) "0.5x Ultra-Wide + " else ""}${"%.1f".format(hardwareInfo.hardwareMinZoom)}x–${"%.1f".format(hardwareInfo.hardwareMaxZoom)}x HW • 20x Hybrid"
+                )
+                DiagnosticRow(
+                    label = "Pro Manual Sensor",
+                    value = if (hardwareInfo.supportsManualSensor) "${hardwareInfo.isoRangeLabel} + Shutter" else "Auto Exposure Only"
+                )
+                DiagnosticRow(
+                    label = "Manual Focus",
+                    value = if (hardwareInfo.supportsManualFocus && hardwareInfo.minFocusDistance > 0.05f) {
+                        "Supported (Macro ${"%.1f".format(1f / hardwareInfo.minFocusDistance)}m–∞)"
+                    } else {
+                        "Fixed Focus"
                     }
                 )
                 DiagnosticRow("App ID (APK)", BuildConfig.APPLICATION_ID)
